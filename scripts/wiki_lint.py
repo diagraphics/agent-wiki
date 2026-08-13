@@ -3,6 +3,7 @@
 Derives all checks from wiki content; no repo-specific configuration.
 """
 import argparse
+import posixpath
 import re
 import sys
 from dataclasses import dataclass
@@ -46,21 +47,57 @@ def extract_code_refs(text):
     return refs
 
 
+_RESERVED = ("index.md", "log.md", "log-archive.md")
+
+
+def resolve_page_link(target, source="index.md"):
+    """Resolve a Markdown link found in `source` to a wiki-root-relative page path.
+
+    `source` is itself wiki-root-relative, so a link is interpreted relative to the
+    directory holding the page that contains it -- `../packages/pdf.md` written in
+    `architecture/overview.md` resolves to `packages/pdf.md`. Returns None when the
+    target is not a local wiki page: external URLs, absolute/home paths, placeholders,
+    and links that escape the wiki dir (those name repo files, not wiki pages).
+    """
+    target = target.split("#")[0].strip()
+    if not target or "://" in target or not target.endswith(".md"):
+        return None
+    if target.startswith(("/", "~", "<")):
+        return None
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), target))
+    if resolved == ".." or resolved.startswith("../"):
+        return None
+    return resolved
+
+
 def parse_index(index_text):
-    pages = set()
+    """Pages declared by index.md, as wiki-root-relative paths.
+
+    Reserved files are dropped so an index that links its own log does not read as a
+    dangling entry (they are never in the on-disk page set).
+    """
+    declared = set()
     for target in extract_md_links(index_text):
-        target = target.split("#")[0]
-        if target.endswith(".md") and "/" not in target and "://" not in target:
-            pages.add(target)
-    return pages
+        page = resolve_page_link(target, "index.md")
+        if page is not None and page not in _RESERVED:
+            declared.add(page)
+    return declared
 
 
 def find_pages(wiki_dir):
-    return {
-        p.name
-        for p in Path(wiki_dir).glob("*.md")
-        if p.name not in ("index.md", "log.md", "log-archive.md")
-    }
+    """Every page on disk, at any depth, as wiki-root-relative posix paths.
+
+    Wikis organize pages into subdirectories (architecture/, projects/, ...), so this
+    recurses. Only the reserved files AT THE ROOT are excluded -- `architecture/log.md`
+    is an ordinary page.
+    """
+    root = Path(wiki_dir)
+    pages = set()
+    for p in root.rglob("*.md"):
+        rel = p.relative_to(root).as_posix()
+        if rel not in _RESERVED:
+            pages.add(rel)
+    return pages
 
 
 def check_index_disk(declared, on_disk):
@@ -74,21 +111,22 @@ def check_index_disk(declared, on_disk):
     return issues
 
 
-def _local_md_targets(text):
+def _page_links(text, source):
+    """Wiki pages linked from `text`, which lives in page `source`."""
     out = set()
     for t in extract_md_links(text):
-        t = t.split("#")[0]
-        if t.endswith(".md") and "/" not in t and "://" not in t:
-            out.add(t)
+        page = resolve_page_link(t, source)
+        if page is not None:
+            out.add(page)
     return out
 
 
 def check_broken_links(wiki_dir, on_disk):
     issues = []
-    valid = on_disk | {"index.md", "log.md"}
+    valid = on_disk | set(_RESERVED)
     for name in sorted(on_disk):
         text = (Path(wiki_dir) / name).read_text()
-        for t in sorted(_local_md_targets(text)):
+        for t in sorted(_page_links(text, name)):
             if t not in valid:
                 issues.append(Issue("error", "broken-wiki-link",
                                     f"{name} links to {t} which does not exist"))
@@ -96,9 +134,9 @@ def check_broken_links(wiki_dir, on_disk):
 
 
 def find_orphans(wiki_dir, on_disk, index_text):
-    linked = set(_local_md_targets(index_text))
+    linked = _page_links(index_text, "index.md")
     for name in on_disk:
-        linked |= _local_md_targets((Path(wiki_dir) / name).read_text())
+        linked |= _page_links((Path(wiki_dir) / name).read_text(), name)
     return [
         Issue("warning", "orphan-page",
               f"{f} is not linked from index.md or any page")

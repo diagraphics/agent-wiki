@@ -10,9 +10,71 @@ def test_extract_code_refs_only_pathlike_backticks():
     text = "Use `core/v2/views.py` and `scripts/wiki_lint.py:42` but not `grep` or `Foo`."
     assert wl.extract_code_refs(text) == ["core/v2/views.py", "scripts/wiki_lint.py"]
 
-def test_parse_index_collects_local_md_links_only():
+def test_parse_index_collects_local_md_links_including_subdirs():
+    # Subdirectory pages are real pages: a wiki organized into architecture/, projects/,
+    # ... must have its index entries recognized, not silently dropped.
     index = "| [Arch](arch.md) | x |\n| [Ops](ops.md#deploy) | y |\n[ext](http://x.md)\n[sub](sub/z.md)"
-    assert wl.parse_index(index) == {"arch.md", "ops.md"}
+    assert wl.parse_index(index) == {"arch.md", "ops.md", "sub/z.md"}
+
+def test_parse_index_ignores_reserved_and_escaping_targets():
+    index = "[Log](log.md)\n[Index](index.md)\n[Repo](../../CLAUDE.md)\n[Arch](arch.md)"
+    assert wl.parse_index(index) == {"arch.md"}
+
+def test_find_pages_recurses_into_subdirectories(tmp_path):
+    (tmp_path / "index.md").write_text("i")
+    (tmp_path / "log.md").write_text("l")
+    (tmp_path / "arch.md").write_text("a")
+    (tmp_path / "architecture").mkdir()
+    (tmp_path / "architecture" / "backend.md").write_text("b")
+    (tmp_path / "architecture" / "log.md").write_text("not the reserved log")
+    (tmp_path / "projects" / "deep").mkdir(parents=True)
+    (tmp_path / "projects" / "deep" / "x.md").write_text("x")
+    assert wl.find_pages(str(tmp_path)) == {
+        "arch.md", "architecture/backend.md", "architecture/log.md", "projects/deep/x.md",
+    }
+
+def test_resolve_page_link_is_relative_to_containing_page():
+    assert wl.resolve_page_link("../packages/pdf.md", "architecture/overview.md") == "packages/pdf.md"
+    assert wl.resolve_page_link("frontend.md", "architecture/overview.md") == "architecture/frontend.md"
+    assert wl.resolve_page_link("./arch.md", "index.md") == "arch.md"
+    assert wl.resolve_page_link("../../CLAUDE.md", "architecture/overview.md") is None
+    assert wl.resolve_page_link("http://x/y.md", "index.md") is None
+
+def test_check_broken_links_resolves_nested_relative_targets(tmp_path):
+    (tmp_path / "architecture").mkdir()
+    (tmp_path / "packages").mkdir()
+    (tmp_path / "packages" / "pdf.md").write_text("p")
+    (tmp_path / "architecture" / "overview.md").write_text(
+        "[ok](../packages/pdf.md) [sib](backend.md) [gone](../packages/nope.md) [out](../../CLAUDE.md)"
+    )
+    (tmp_path / "architecture" / "backend.md").write_text("b")
+    on_disk = {"architecture/overview.md", "architecture/backend.md", "packages/pdf.md"}
+    issues = wl.check_broken_links(str(tmp_path), on_disk)
+    assert [(i.code, i.severity) for i in issues] == [("broken-wiki-link", "error")]
+    assert "packages/nope.md" in issues[0].message
+
+def test_find_orphans_counts_nested_inbound_links(tmp_path):
+    (tmp_path / "architecture").mkdir()
+    (tmp_path / "packages").mkdir()
+    (tmp_path / "architecture" / "overview.md").write_text("see [pdf](../packages/pdf.md)")
+    (tmp_path / "packages" / "pdf.md").write_text("no links")
+    (tmp_path / "packages" / "lonely.md").write_text("nobody links me")
+    index = "[Overview](architecture/overview.md)"
+    on_disk = {"architecture/overview.md", "packages/pdf.md", "packages/lonely.md"}
+    issues = wl.find_orphans(str(tmp_path), on_disk, index)
+    assert [(i.code, i.severity) for i in issues] == [("orphan-page", "warning")]
+    assert "packages/lonely.md" in issues[0].message
+
+def test_lint_accepts_nested_wiki_and_flags_nested_undeclared(tmp_path):
+    wiki = tmp_path / ".claude" / "wiki"
+    (wiki / "architecture").mkdir(parents=True)
+    (wiki / "log.md").write_text("# Log\n\n## [2026-06-12] ingest | seed\n")
+    (wiki / "architecture" / "overview.md").write_text("declared page")
+    (wiki / "architecture" / "stray.md").write_text("undeclared page")
+    (wiki / "index.md").write_text("# Index\n\n[Overview](architecture/overview.md)\n")
+    codes = {i.code for i in wl.lint(str(wiki), str(tmp_path))}
+    assert "undeclared-page" in codes
+    assert "dangling-index-entry" not in codes
 
 def test_find_pages_excludes_index_and_log(tmp_path):
     (tmp_path / "index.md").write_text("i")
